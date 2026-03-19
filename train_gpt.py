@@ -26,6 +26,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel as DDP
+from training_diagnostics import (
+    OnlineDiagnostics,
+    build_frequency_bucket_lut,
+    collect_gradient_metrics,
+    emit_diag_json,
+    eval_validation_diagnostics,
+)
 
 # -----------------------------
 # HYPERPARAMETERS
@@ -49,6 +56,9 @@ class Hyperparameters:
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    diag_eval_tokens = int(os.environ.get("DIAG_EVAL_TOKENS", 1_048_576))
+    diag_eval_batch_seqs = int(os.environ.get("DIAG_EVAL_BATCH_SEQS", 16))
+    diag_heavy_every = int(os.environ.get("DIAG_HEAVY_EVERY", 200))
 
     # Training length.
     iterations = int(os.environ.get("ITERATIONS", 20000))
@@ -698,6 +708,11 @@ class GPT(nn.Module):
                 nn.init.zeros_(module.weight)
 
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+        logits = self.forward_logits(input_ids).reshape(-1, self.tok_emb.num_embeddings)
+        targets = target_ids.reshape(-1)
+        return F.cross_entropy(logits.float(), targets, reduction="mean")
+
+    def forward_logits(self, input_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
@@ -720,8 +735,7 @@ class GPT(nn.Module):
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
             logits_proj = self.lm_head(x)
-        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
-        return F.cross_entropy(logits.float(), targets, reduction="mean")
+        return self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
 
 
 # -----------------------------
@@ -783,6 +797,9 @@ def main() -> None:
             with open(logfile, "a", encoding="utf-8") as f:
                 print(msg, file=f)
 
+    if master_process and logfile is not None:
+        log0(f"diagnostics_hint: python3 training_diagnostics.py {logfile} --follow")
+
     log0(code, console=False)
     log0("=" * 100, console=False)
     log0(f"Running Python {sys.version}", console=False)
@@ -815,6 +832,7 @@ def main() -> None:
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size, device
     )
+    freq_bucket_lut = build_frequency_bucket_lut(val_tokens[:-1], args.vocab_size, device)
     log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
     log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
@@ -920,6 +938,11 @@ def main() -> None:
             opt.zero_grad(set_to_none=True)
 
     max_wallclock_ms = 1000.0 * args.max_wallclock_seconds if args.max_wallclock_seconds > 0 else None
+    online_diag = OnlineDiagnostics(
+        iterations=args.iterations,
+        train_batch_tokens=args.train_batch_tokens,
+        max_wallclock_seconds=args.max_wallclock_seconds,
+    )
 
     def lr_mul(step: int, elapsed_ms: float) -> float:
         if args.warmdown_iters <= 0:
@@ -993,6 +1016,35 @@ def main() -> None:
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                 f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
             )
+            diag_extra = None
+            if args.diag_eval_tokens > 0:
+                was_training = base_model.training
+                base_model.eval()
+                diag_extra = eval_validation_diagnostics(
+                    logits_fn=base_model.forward_logits,
+                    seq_len=args.train_seq_len,
+                    rank=rank,
+                    world_size=world_size,
+                    device=device,
+                    val_tokens=val_tokens,
+                    max_eval_tokens=args.diag_eval_tokens,
+                    batch_seqs=args.diag_eval_batch_seqs,
+                    base_bytes_lut=base_bytes_lut,
+                    has_leading_space_lut=has_leading_space_lut,
+                    is_boundary_token_lut=is_boundary_token_lut,
+                    freq_bucket_lut=freq_bucket_lut,
+                )
+                base_model.train(was_training)
+            emit_diag_json(
+                log0,
+                online_diag.record_val(
+                    step=step,
+                    val_loss=val_loss,
+                    val_bpb=val_bpb,
+                    train_time_ms=training_time_ms,
+                    extra_metrics=diag_extra,
+                ),
+            )
             torch.cuda.synchronize()
             t0 = time.perf_counter()
 
@@ -1027,6 +1079,14 @@ def main() -> None:
             for group in opt.param_groups:
                 group["lr"] = group["base_lr"] * scale
 
+        grad_metrics = None
+        should_collect_heavy_diag = (
+            args.diag_heavy_every > 0
+            and (step < 10 or step % args.diag_heavy_every == 0 or should_validate)
+        )
+        if should_collect_heavy_diag:
+            grad_metrics = collect_gradient_metrics(base_model.named_parameters())
+
         if args.grad_clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(base_model.parameters(), args.grad_clip_norm)
         for opt in optimizers:
@@ -1035,15 +1095,30 @@ def main() -> None:
 
         step += 1
         approx_training_time_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
+        train_loss_for_log = train_loss.detach().clone()
+        if distributed:
+            dist.all_reduce(train_loss_for_log, op=dist.ReduceOp.SUM)
+            train_loss_for_log /= world_size
         should_log_train = (
             args.train_log_every > 0
             and (step <= 10 or step % args.train_log_every == 0 or stop_after_step is not None)
         )
         if should_log_train:
             log0(
-                f"step:{step}/{args.iterations} train_loss:{train_loss.item():.4f} "
+                f"step:{step}/{args.iterations} train_loss:{train_loss_for_log.item():.4f} "
                 f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms"
             )
+        emit_diag_json(
+            log0,
+            online_diag.record_train(
+                step=step,
+                train_loss=float(train_loss_for_log.item()),
+                train_time_ms=approx_training_time_ms,
+                lr_scale=scale,
+                muon_momentum=muon_momentum,
+                grad_metrics=grad_metrics,
+            ),
+        )
 
         # Needed to sync whether we've reached the wallclock cap.
         reached_cap = max_wallclock_ms is not None and approx_training_time_ms >= max_wallclock_ms

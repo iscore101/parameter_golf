@@ -27,6 +27,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel as DDP
 from training_diagnostics import (
     OnlineDiagnostics,
@@ -106,6 +107,10 @@ class Hyperparameters:
     ttt_steps_per_stride = int(os.environ.get("TTT_STEPS_PER_STRIDE", 1))
     ttt_adapt_tokens = int(os.environ.get("TTT_ADAPT_TOKENS", os.environ.get("DOC_EVAL_STRIDE", "128")))
     ttt_state_momentum = float(os.environ.get("TTT_STATE_MOMENTUM", 0.8))
+    prefill_len = int(os.environ.get("PREFILL_LEN", os.environ.get("DOC_EVAL_SEQ_LEN", os.environ.get("TRAIN_SEQ_LEN", "1024"))))
+    score_block = int(os.environ.get("SCORE_BLOCK", os.environ.get("DOC_EVAL_STRIDE", "128")))
+    kv_dtype = os.environ.get("KV_DTYPE", "bfloat16")
+    max_eval_seq_len = int(os.environ.get("MAX_EVAL_SEQ_LEN", os.environ.get("DOC_EVAL_SEQ_LEN", os.environ.get("TRAIN_SEQ_LEN", "1024"))))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -404,6 +409,23 @@ def reduce_validation_totals(loss_sum: Tensor, token_count: Tensor, byte_count: 
     tokens_per_byte = token_count.item() / byte_count.item()
     return val_loss, float(bits_per_token * tokens_per_byte)
 
+
+def resolve_kv_cache_dtype(name: str) -> torch.dtype:
+    key = name.strip().lower()
+    mapping = {
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+        "half": torch.float16,
+        "fp32": torch.float32,
+        "float32": torch.float32,
+    }
+    if key not in mapping:
+        supported = ", ".join(sorted(mapping))
+        raise ValueError(f"Unsupported KV_DTYPE={name!r}; expected one of: {supported}")
+    return mapping[key]
+
 # -----------------------------
 # POST-TRAINING QUANTIZATION
 # -----------------------------
@@ -662,7 +684,7 @@ class Rotary(nn.Module):
         if (
             self._cos_cached is None
             or self._sin_cached is None
-            or self._seq_len_cached != seq_len
+            or self._seq_len_cached < seq_len
             or self._cos_cached.device != device
         ):
             t = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
@@ -670,7 +692,7 @@ class Rotary(nn.Module):
             self._cos_cached = freqs.cos()[None, None, :, :]
             self._sin_cached = freqs.sin()[None, None, :, :]
             self._seq_len_cached = seq_len
-        return self._cos_cached.to(dtype=dtype), self._sin_cached.to(dtype=dtype)
+        return self._cos_cached[:, :, :seq_len, :].to(dtype=dtype), self._sin_cached[:, :, :seq_len, :].to(dtype=dtype)
 
 
 def apply_rotary_emb(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
@@ -707,11 +729,13 @@ class ConditionedAttentionAdapter(nn.Module):
     def __init__(self, dim: int, kv_dim: int, rank: int, alpha: float, cond_dim: int):
         super().__init__()
         self.q_delta = LowRankAdapter(dim, dim, rank, alpha, cond_dim)
+        self.k_delta = LowRankAdapter(dim, kv_dim, rank, alpha, cond_dim)
         self.v_delta = LowRankAdapter(dim, kv_dim, rank, alpha, cond_dim)
         self.out_delta = LowRankAdapter(dim, dim, rank, alpha, cond_dim)
 
     def reset_parameters(self) -> None:
         self.q_delta.reset_parameters()
+        self.k_delta.reset_parameters()
         self.v_delta.reset_parameters()
         self.out_delta.reset_parameters()
 
@@ -811,6 +835,46 @@ def scaled_dot_product_attention_gqa(q: Tensor, k: Tensor, v: Tensor, is_causal:
     return F.scaled_dot_product_attention(q, k, v, attn_mask=None, is_causal=is_causal)
 
 
+_STREAM_MASK_CACHE: dict[tuple[int, int, int, str, int | None], Tensor] = {}
+
+
+def build_streaming_causal_mask(q_len: int, kv_len: int, past_len: int, device: torch.device) -> Tensor:
+    key = (q_len, kv_len, past_len, device.type, device.index)
+    cached = _STREAM_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    q_positions = torch.arange(q_len, device=device)[:, None]
+    k_positions = torch.arange(kv_len, device=device)[None, :]
+    mask = k_positions <= (past_len + q_positions)
+    _STREAM_MASK_CACHE[key] = mask
+    return mask
+
+
+def scaled_dot_product_attention_gqa_streaming(q: Tensor, k: Tensor, v: Tensor, past_len: int) -> Tensor:
+    attn_mask = build_streaming_causal_mask(q.size(-2), k.size(-2), past_len, q.device)
+    with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+        if _SDPA_SUPPORTS_ENABLE_GQA:
+            return F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                is_causal=False,
+                enable_gqa=(q.size(1) != k.size(1)),
+            )
+        if q.size(1) != k.size(1):
+            repeat = q.size(1) // k.size(1)
+            k = k.repeat_interleave(repeat, dim=1)
+            v = v.repeat_interleave(repeat, dim=1)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+
+
+@dataclass
+class AttentionKVCache:
+    k: Tensor
+    v: Tensor
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(
         self,
@@ -839,6 +903,27 @@ class CausalSelfAttention(nn.Module):
         self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
         self.rotary = Rotary(self.head_dim, base=rope_base)
 
+    def project_qkv(
+        self,
+        x: Tensor,
+        adapter: ConditionedAttentionAdapter | None = None,
+        doc_state: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        bsz, seqlen, _ = x.shape
+        q = self.c_q(x)
+        k = self.c_k(x)
+        v = self.c_v(x)
+        if adapter is not None:
+            q = q + adapter.q_delta(x, doc_state)
+            k = k + adapter.k_delta(x, doc_state)
+            v = v + adapter.v_delta(x, doc_state)
+        q = q.reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = F.rms_norm(q, (q.size(-1),))
+        k = F.rms_norm(k, (k.size(-1),))
+        return q, k, v
+
     def forward(
         self,
         x: Tensor,
@@ -846,18 +931,7 @@ class CausalSelfAttention(nn.Module):
         doc_state: Tensor | None = None,
     ) -> Tensor:
         bsz, seqlen, dim = x.shape
-        q = self.c_q(x)
-        if adapter is not None:
-            q = q + adapter.q_delta(x, doc_state)
-        k = self.c_k(x)
-        v = self.c_v(x)
-        if adapter is not None:
-            v = v + adapter.v_delta(x, doc_state)
-        q = q.reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        q = F.rms_norm(q, (q.size(-1),))
-        k = F.rms_norm(k, (k.size(-1),))
+        q, k, v = self.project_qkv(x, adapter=adapter, doc_state=doc_state)
         cos, sin = self.rotary(seqlen, x.device, q.dtype)
         q = apply_rotary_emb(q, cos, sin)
         k = apply_rotary_emb(k, cos, sin)
@@ -868,6 +942,70 @@ class CausalSelfAttention(nn.Module):
         if adapter is not None:
             out = out + adapter.out_delta(y, doc_state)
         return out
+
+    def forward_stream(
+        self,
+        x: Tensor,
+        cache: AttentionKVCache | None = None,
+        adapter: ConditionedAttentionAdapter | None = None,
+        doc_state: Tensor | None = None,
+        kv_dtype: torch.dtype = torch.bfloat16,
+        max_seq_len: int | None = None,
+    ) -> tuple[Tensor, AttentionKVCache]:
+        bsz, seqlen, dim = x.shape
+        if bsz != 1:
+            raise ValueError(f"KV-cached streaming only supports batch size 1, got {bsz}")
+        if max_seq_len is not None and max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be positive when provided, got {max_seq_len}")
+        q, k_raw, v = self.project_qkv(x, adapter=adapter, doc_state=doc_state)
+
+        past_k = None if cache is None else cache.k
+        past_v = None if cache is None else cache.v
+        past_len_total = 0 if past_k is None else int(past_k.size(-2))
+        if max_seq_len is None:
+            keep_past = past_len_total
+        else:
+            keep_past = max(max_seq_len - seqlen, 0)
+            keep_past = min(keep_past, past_len_total)
+        if past_k is not None and keep_past > 0:
+            past_k = past_k[:, :, -keep_past:, :]
+            past_v = past_v[:, :, -keep_past:, :]
+        else:
+            past_k = None
+            past_v = None
+            keep_past = 0
+
+        total_len = keep_past + seqlen
+        cos, sin = self.rotary(total_len, x.device, q.dtype)
+        q = apply_rotary_emb(q, cos[:, :, keep_past:total_len, :], sin[:, :, keep_past:total_len, :])
+        curr_k = apply_rotary_emb(k_raw, cos[:, :, keep_past:total_len, :], sin[:, :, keep_past:total_len, :])
+        q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
+        if past_k is not None:
+            past_rot = apply_rotary_emb(
+                past_k.to(device=x.device, dtype=q.dtype),
+                cos[:, :, :keep_past, :],
+                sin[:, :, :keep_past, :],
+            )
+            all_k = torch.cat((past_rot, curr_k), dim=-2)
+            all_v = torch.cat((past_v.to(device=x.device, dtype=v.dtype), v), dim=-2)
+        else:
+            all_k = curr_k
+            all_v = v
+        y = scaled_dot_product_attention_gqa_streaming(q, all_k, all_v, past_len=keep_past)
+        y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
+        out = self.proj(y)
+        if adapter is not None:
+            out = out + adapter.out_delta(y, doc_state)
+
+        cached_k = k_raw.detach().to(dtype=kv_dtype)
+        cached_v = v.detach().to(dtype=kv_dtype)
+        if past_k is not None:
+            cached_k = torch.cat((past_k.to(dtype=kv_dtype), cached_k), dim=-2)
+            cached_v = torch.cat((past_v.to(dtype=kv_dtype), cached_v), dim=-2)
+        if max_seq_len is not None and cached_k.size(-2) > max_seq_len:
+            cached_k = cached_k[:, :, -max_seq_len:, :]
+            cached_v = cached_v[:, :, -max_seq_len:, :]
+        return out, AttentionKVCache(k=cached_k.contiguous(), v=cached_v.contiguous())
 
 
 class MLP(nn.Module):
@@ -916,6 +1054,30 @@ class Block(nn.Module):
         x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
         x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
+
+    def forward_stream(
+        self,
+        x: Tensor,
+        x0: Tensor,
+        cache: AttentionKVCache | None = None,
+        attn_adapter: ConditionedAttentionAdapter | None = None,
+        doc_state: Tensor | None = None,
+        kv_dtype: torch.dtype = torch.bfloat16,
+        max_seq_len: int | None = None,
+    ) -> tuple[Tensor, AttentionKVCache]:
+        mix = self.resid_mix.to(dtype=x.dtype)
+        x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
+        attn_out, next_cache = self.attn.forward_stream(
+            self.attn_norm(x),
+            cache=cache,
+            adapter=attn_adapter,
+            doc_state=doc_state,
+            kv_dtype=kv_dtype,
+            max_seq_len=max_seq_len,
+        )
+        x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
+        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        return x, next_cache
 
 
 class GPT(nn.Module):
@@ -1007,6 +1169,49 @@ class GPT(nn.Module):
             )
         return self.final_norm(x)
 
+    def forward_features_stream(
+        self,
+        input_ids: Tensor,
+        kv_cache: list[AttentionKVCache | None] | None = None,
+        conditioner: DocumentConditioner | None = None,
+        doc_state: Tensor | None = None,
+        kv_dtype: torch.dtype = torch.bfloat16,
+        max_seq_len: int | None = None,
+    ) -> tuple[Tensor, list[AttentionKVCache]]:
+        x = self.tok_emb(input_ids)
+        x = F.rms_norm(x, (x.size(-1),))
+        x0 = x
+        skips: list[Tensor] = []
+        caches = [None] * len(self.blocks) if kv_cache is None else list(kv_cache)
+        if len(caches) != len(self.blocks):
+            raise ValueError(f"Expected {len(self.blocks)} KV cache entries, got {len(caches)}")
+
+        for i in range(self.num_encoder_layers):
+            x, caches[i] = self.blocks[i].forward_stream(
+                x,
+                x0,
+                cache=caches[i],
+                attn_adapter=None if conditioner is None else conditioner.attn_for_block(i),
+                doc_state=doc_state,
+                kv_dtype=kv_dtype,
+                max_seq_len=max_seq_len,
+            )
+            skips.append(x)
+        for i in range(self.num_decoder_layers):
+            if skips:
+                x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
+            block_idx = self.num_encoder_layers + i
+            x, caches[block_idx] = self.blocks[block_idx].forward_stream(
+                x,
+                x0,
+                cache=caches[block_idx],
+                attn_adapter=None if conditioner is None else conditioner.attn_for_block(block_idx),
+                doc_state=doc_state,
+                kv_dtype=kv_dtype,
+                max_seq_len=max_seq_len,
+            )
+        return self.final_norm(x), caches
+
     def forward_logits(
         self,
         input_ids: Tensor,
@@ -1027,6 +1232,37 @@ class GPT(nn.Module):
         if return_hidden:
             return logits, x
         return logits
+
+    def forward_logits_stream(
+        self,
+        input_ids: Tensor,
+        kv_cache: list[AttentionKVCache | None] | None = None,
+        conditioner: DocumentConditioner | None = None,
+        doc_state: Tensor | None = None,
+        kv_dtype: torch.dtype = torch.bfloat16,
+        max_seq_len: int | None = None,
+        return_hidden: bool = False,
+    ) -> tuple[Tensor, list[AttentionKVCache]] | tuple[Tensor, Tensor, list[AttentionKVCache]]:
+        x, caches = self.forward_features_stream(
+            input_ids,
+            kv_cache=kv_cache,
+            conditioner=conditioner,
+            doc_state=doc_state,
+            kv_dtype=kv_dtype,
+            max_seq_len=max_seq_len,
+        )
+        if self.tie_embeddings:
+            logits_proj = F.linear(x, self.tok_emb.weight)
+        else:
+            if self.lm_head is None:
+                raise RuntimeError("lm_head is required when tie_embeddings=False")
+            logits_proj = self.lm_head(x)
+        if conditioner is not None:
+            logits_proj = logits_proj + conditioner.logit_delta(x, doc_state)
+        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+        if return_hidden:
+            return logits, x, caches
+        return logits, caches
 
 
 # -----------------------------
@@ -1052,7 +1288,7 @@ def reset_adam_state(optimizer: torch.optim.Optimizer) -> None:
                     state["step"] = 0
 
 
-def eval_val_document_ttt(
+def eval_val_document_ttt_windowed(
     args: Hyperparameters,
     base_model: GPT,
     rank: int,
@@ -1064,9 +1300,6 @@ def eval_val_document_ttt(
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
 ) -> tuple[float, float]:
-    if args.ttt_lora_rank <= 0:
-        raise ValueError("TTT_LORA_RANK must be positive to enable document test-time training")
-
     loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     token_count = torch.zeros((), device=device, dtype=torch.float64)
     byte_count = torch.zeros((), device=device, dtype=torch.float64)
@@ -1163,6 +1396,189 @@ def eval_val_document_ttt(
         base_model.train(was_training)
 
     return reduce_validation_totals(loss_sum, token_count, byte_count)
+
+
+def eval_val_document_ttt_kv_cached(
+    args: Hyperparameters,
+    base_model: GPT,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    all_val_tokens: Tensor,
+    document_spans: list[tuple[int, int]],
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
+    kv_dtype = resolve_kv_cache_dtype(args.kv_dtype)
+    score_block = max(1, args.score_block)
+    max_eval_seq_len = max(1, args.max_eval_seq_len)
+    if max_eval_seq_len < score_block:
+        raise ValueError(
+            f"MAX_EVAL_SEQ_LEN must be >= SCORE_BLOCK for KV-cached eval; "
+            f"got MAX_EVAL_SEQ_LEN={args.max_eval_seq_len} SCORE_BLOCK={args.score_block}"
+        )
+    prefill_len = min(max(args.prefill_len, score_block), max_eval_seq_len)
+
+    loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    token_count = torch.zeros((), device=device, dtype=torch.float64)
+    byte_count = torch.zeros((), device=device, dtype=torch.float64)
+    my_docs = take_rank_slice(document_spans, rank, world_size)
+    was_training = base_model.training
+    base_model.eval()
+    requires_grad = [param.requires_grad for param in base_model.parameters()]
+    for param in base_model.parameters():
+        param.requires_grad_(False)
+
+    conditioner = DocumentConditioner(
+        base_model,
+        rank=args.ttt_lora_rank,
+        alpha=args.ttt_lora_alpha,
+        num_layers=args.ttt_lora_layers,
+        state_momentum=args.ttt_state_momentum,
+    ).to(device)
+    optimizer = torch.optim.Adam(
+        conditioner.parameters(),
+        lr=args.ttt_lora_lr,
+        betas=(args.beta1, args.beta2),
+        eps=1e-10,
+    )
+
+    try:
+        for doc_start, doc_stop in my_docs:
+            doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
+            pred_tokens = doc.numel() - 1
+            if pred_tokens <= 0:
+                continue
+
+            conditioner.reset_parameters()
+            reset_adam_state(optimizer)
+            doc_state = conditioner.initial_state(device)
+            kv_cache: list[AttentionKVCache | None] = [None] * len(base_model.blocks)
+            cursor = 0
+            initial_chunk = min(max(prefill_len, score_block), pred_tokens)
+
+            while cursor < pred_tokens:
+                chunk_len = initial_chunk if cursor == 0 else min(score_block, pred_tokens - cursor)
+                x = doc[cursor : cursor + chunk_len].unsqueeze(0)
+                y = doc[cursor + 1 : cursor + chunk_len + 1].unsqueeze(0)
+                adapt_width = min(args.ttt_adapt_tokens, chunk_len)
+                adapt_start = chunk_len - adapt_width
+                needs_update = args.ttt_steps_per_stride > 0 and cursor + chunk_len < pred_tokens
+                grad_mode = torch.enable_grad() if needs_update else torch.inference_mode()
+                with grad_mode:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        logits, hidden, next_cache = base_model.forward_logits_stream(
+                            x,
+                            kv_cache=kv_cache,
+                            conditioner=conditioner,
+                            doc_state=doc_state,
+                            kv_dtype=kv_dtype,
+                            max_seq_len=max_eval_seq_len,
+                            return_hidden=True,
+                        )
+                        losses = token_nll(logits, y)[0]
+
+                accumulate_scored_span(
+                    losses.detach(),
+                    x[0],
+                    y[0],
+                    0,
+                    chunk_len,
+                    base_bytes_lut,
+                    has_leading_space_lut,
+                    is_boundary_token_lut,
+                    loss_sum,
+                    byte_count,
+                    token_count,
+                )
+                doc_state = conditioner.update_state(
+                    doc_state,
+                    hidden.detach()[0],
+                    adapt_start,
+                    chunk_len,
+                )
+                if not needs_update:
+                    kv_cache = next_cache
+                    cursor += chunk_len
+                    continue
+
+                optimizer.zero_grad(set_to_none=True)
+                weighted_ttt_loss(losses, adapt_start, chunk_len).backward()
+                optimizer.step()
+                for _ in range(1, args.ttt_steps_per_stride):
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        extra_logits, _ = base_model.forward_logits_stream(
+                            x,
+                            kv_cache=kv_cache,
+                            conditioner=conditioner,
+                            doc_state=doc_state,
+                            kv_dtype=kv_dtype,
+                            max_seq_len=max_eval_seq_len,
+                        )
+                        extra_losses = token_nll(extra_logits, y)[0]
+                    weighted_ttt_loss(extra_losses, adapt_start, chunk_len).backward()
+                    optimizer.step()
+                with torch.inference_mode():
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        _, kv_cache = base_model.forward_logits_stream(
+                            x,
+                            kv_cache=kv_cache,
+                            conditioner=conditioner,
+                            doc_state=doc_state,
+                            kv_dtype=kv_dtype,
+                            max_seq_len=max_eval_seq_len,
+                        )
+                cursor += chunk_len
+    finally:
+        optimizer.zero_grad(set_to_none=True)
+        for param, flag in zip(base_model.parameters(), requires_grad, strict=True):
+            param.requires_grad_(flag)
+        base_model.train(was_training)
+
+    return reduce_validation_totals(loss_sum, token_count, byte_count)
+
+
+def eval_val_document_ttt(
+    args: Hyperparameters,
+    base_model: GPT,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    all_val_tokens: Tensor,
+    document_spans: list[tuple[int, int]],
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
+    if args.ttt_lora_rank <= 0:
+        raise ValueError("TTT_LORA_RANK must be positive to enable document test-time training")
+    if args.prefill_len <= 0 or args.score_block <= 0 or args.max_eval_seq_len <= 0:
+        return eval_val_document_ttt_windowed(
+            args,
+            base_model,
+            rank,
+            world_size,
+            device,
+            all_val_tokens,
+            document_spans,
+            base_bytes_lut,
+            has_leading_space_lut,
+            is_boundary_token_lut,
+        )
+    return eval_val_document_ttt_kv_cached(
+        args,
+        base_model,
+        rank,
+        world_size,
+        device,
+        all_val_tokens,
+        document_spans,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+    )
 
 
 # -----------------------------
@@ -1271,7 +1687,9 @@ def main() -> None:
     log0(
         f"doc_eval:docs:{len(document_spans)} stride:{args.doc_eval_stride} seq_len:{args.doc_eval_seq_len} "
         f"ttt_rank:{args.ttt_lora_rank} ttt_layers:{args.ttt_lora_layers} "
-        f"adapt_tokens:{args.ttt_adapt_tokens} state_momentum:{args.ttt_state_momentum:.3f}"
+        f"adapt_tokens:{args.ttt_adapt_tokens} state_momentum:{args.ttt_state_momentum:.3f} "
+        f"prefill_len:{args.prefill_len} score_block:{args.score_block} "
+        f"kv_dtype:{args.kv_dtype} max_eval_seq_len:{args.max_eval_seq_len}"
     )
 
     # -----------------------------
@@ -1636,6 +2054,11 @@ def main() -> None:
         torch._dynamo.reset()
         torch.cuda.synchronize()
         t_ttt = time.perf_counter()
+        eval_mode = "kv_cached" if args.prefill_len > 0 and args.score_block > 0 and args.max_eval_seq_len > 0 else "windowed"
+        log0(
+            f"doc_ttt_eval_mode:{eval_mode} prefill_len:{args.prefill_len} score_block:{args.score_block} "
+            f"max_eval_seq_len:{args.max_eval_seq_len} kv_dtype:{args.kv_dtype}"
+        )
         ttt_val_loss, ttt_val_bpb = eval_val_document_ttt(
             args,
             base_model,

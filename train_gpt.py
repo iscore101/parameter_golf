@@ -873,6 +873,7 @@ def scaled_dot_product_attention_gqa_streaming(q: Tensor, k: Tensor, v: Tensor, 
 class AttentionKVCache:
     k: Tensor
     v: Tensor
+    next_pos: int = 0
 
 
 class CausalSelfAttention(nn.Module):
@@ -961,6 +962,7 @@ class CausalSelfAttention(nn.Module):
 
         past_k = None if cache is None else cache.k
         past_v = None if cache is None else cache.v
+        next_pos = 0 if cache is None else int(cache.next_pos)
         past_len_total = 0 if past_k is None else int(past_k.size(-2))
         if max_seq_len is None:
             keep_past = past_len_total
@@ -975,18 +977,15 @@ class CausalSelfAttention(nn.Module):
             past_v = None
             keep_past = 0
 
-        total_len = keep_past + seqlen
-        cos, sin = self.rotary(total_len, x.device, q.dtype)
-        q = apply_rotary_emb(q, cos[:, :, keep_past:total_len, :], sin[:, :, keep_past:total_len, :])
-        curr_k = apply_rotary_emb(k_raw, cos[:, :, keep_past:total_len, :], sin[:, :, keep_past:total_len, :])
+        curr_stop = next_pos + seqlen
+        cos, sin = self.rotary(curr_stop, x.device, q.dtype)
+        curr_cos = cos[:, :, next_pos:curr_stop, :]
+        curr_sin = sin[:, :, next_pos:curr_stop, :]
+        q = apply_rotary_emb(q, curr_cos, curr_sin)
+        curr_k = apply_rotary_emb(k_raw, curr_cos, curr_sin)
         q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
         if past_k is not None:
-            past_rot = apply_rotary_emb(
-                past_k.to(device=x.device, dtype=q.dtype),
-                cos[:, :, :keep_past, :],
-                sin[:, :, :keep_past, :],
-            )
-            all_k = torch.cat((past_rot, curr_k), dim=-2)
+            all_k = torch.cat((past_k.to(device=x.device, dtype=q.dtype), curr_k), dim=-2)
             all_v = torch.cat((past_v.to(device=x.device, dtype=v.dtype), v), dim=-2)
         else:
             all_k = curr_k
@@ -997,7 +996,7 @@ class CausalSelfAttention(nn.Module):
         if adapter is not None:
             out = out + adapter.out_delta(y, doc_state)
 
-        cached_k = k_raw.detach().to(dtype=kv_dtype)
+        cached_k = curr_k.detach().to(dtype=kv_dtype)
         cached_v = v.detach().to(dtype=kv_dtype)
         if past_k is not None:
             cached_k = torch.cat((past_k.to(dtype=kv_dtype), cached_k), dim=-2)
@@ -1005,7 +1004,7 @@ class CausalSelfAttention(nn.Module):
         if max_seq_len is not None and cached_k.size(-2) > max_seq_len:
             cached_k = cached_k[:, :, -max_seq_len:, :]
             cached_v = cached_v[:, :, -max_seq_len:, :]
-        return out, AttentionKVCache(k=cached_k.contiguous(), v=cached_v.contiguous())
+        return out, AttentionKVCache(k=cached_k.contiguous(), v=cached_v.contiguous(), next_pos=curr_stop)
 
 
 class MLP(nn.Module):
@@ -1288,6 +1287,89 @@ def reset_adam_state(optimizer: torch.optim.Optimizer) -> None:
                     state["step"] = 0
 
 
+def make_ttt_optimizer(
+    conditioner: DocumentConditioner,
+    args: Hyperparameters,
+    device: torch.device,
+) -> torch.optim.Optimizer:
+    kwargs = dict(
+        lr=args.ttt_lora_lr,
+        betas=(args.beta1, args.beta2),
+        eps=1e-10,
+    )
+    if device.type == "cuda":
+        try:
+            return torch.optim.Adam(conditioner.parameters(), fused=True, **kwargs)
+        except TypeError:
+            pass
+    return torch.optim.Adam(conditioner.parameters(), **kwargs)
+
+
+def iter_batched_documents_without_ttt(
+    document_spans: list[tuple[int, int]],
+    token_budget: int,
+) -> list[list[tuple[int, int, int]]]:
+    docs = sorted(
+        ((doc_stop - doc_start - 1, doc_start, doc_stop) for doc_start, doc_stop in document_spans if doc_stop - doc_start >= 2),
+        reverse=True,
+    )
+    budget = max(1, token_budget)
+    batches: list[list[tuple[int, int, int]]] = []
+    batch: list[tuple[int, int, int]] = []
+    batch_max_pred_tokens = 0
+    for pred_tokens, doc_start, doc_stop in docs:
+        next_max = max(batch_max_pred_tokens, pred_tokens)
+        next_cost = next_max * (len(batch) + 1)
+        if batch and next_cost > budget:
+            batches.append(batch)
+            batch = []
+            batch_max_pred_tokens = 0
+        batch.append((doc_start, doc_stop, pred_tokens))
+        batch_max_pred_tokens = max(batch_max_pred_tokens, pred_tokens)
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+def eval_documents_without_ttt(
+    args: Hyperparameters,
+    base_model: GPT,
+    device: torch.device,
+    all_val_tokens: Tensor,
+    document_spans: list[tuple[int, int]],
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+    loss_sum: Tensor,
+    byte_count: Tensor,
+    token_count: Tensor,
+) -> None:
+    if not document_spans:
+        return
+    for batch in iter_batched_documents_without_ttt(document_spans, args.val_batch_size):
+        batch_size = len(batch)
+        max_pred_tokens = max(pred_tokens for _, _, pred_tokens in batch)
+        x = torch.zeros((batch_size, max_pred_tokens), device=device, dtype=torch.int64)
+        y = torch.zeros_like(x)
+        valid_mask = torch.zeros((batch_size, max_pred_tokens), device=device, dtype=torch.bool)
+        for batch_idx, (doc_start, doc_stop, pred_tokens) in enumerate(batch):
+            doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
+            x[batch_idx, :pred_tokens] = doc[:-1]
+            y[batch_idx, :pred_tokens] = doc[1:]
+            valid_mask[batch_idx, :pred_tokens] = True
+        with torch.inference_mode():
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                logits = base_model.forward_logits(x)
+                losses = token_nll(logits, y)
+        prev_ids = x[valid_mask]
+        tgt_ids = y[valid_mask]
+        token_bytes = base_bytes_lut[tgt_ids].to(torch.float64)
+        token_bytes += (has_leading_space_lut[tgt_ids] & ~is_boundary_token_lut[prev_ids]).to(torch.float64)
+        loss_sum += losses[valid_mask].to(torch.float64).sum()
+        byte_count += token_bytes.sum()
+        token_count += float(sum(pred_tokens for _, _, pred_tokens in batch))
+
+
 def eval_val_document_ttt_windowed(
     args: Hyperparameters,
     base_model: GPT,
@@ -1304,11 +1386,28 @@ def eval_val_document_ttt_windowed(
     token_count = torch.zeros((), device=device, dtype=torch.float64)
     byte_count = torch.zeros((), device=device, dtype=torch.float64)
     my_docs = take_rank_slice(document_spans, rank, world_size)
+    direct_docs = [span for span in my_docs if span[1] - span[0] - 1 <= args.doc_eval_seq_len]
+    ttt_docs = [span for span in my_docs if span[1] - span[0] - 1 > args.doc_eval_seq_len]
     was_training = base_model.training
     base_model.eval()
     requires_grad = [param.requires_grad for param in base_model.parameters()]
     for param in base_model.parameters():
         param.requires_grad_(False)
+
+    # These documents never trigger a TTT optimizer step, so batched plain eval is exact.
+    eval_documents_without_ttt(
+        args,
+        base_model,
+        device,
+        all_val_tokens,
+        direct_docs,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+        loss_sum,
+        byte_count,
+        token_count,
+    )
 
     conditioner = DocumentConditioner(
         base_model,
@@ -1317,15 +1416,10 @@ def eval_val_document_ttt_windowed(
         num_layers=args.ttt_lora_layers,
         state_momentum=args.ttt_state_momentum,
     ).to(device)
-    optimizer = torch.optim.Adam(
-        conditioner.parameters(),
-        lr=args.ttt_lora_lr,
-        betas=(args.beta1, args.beta2),
-        eps=1e-10,
-    )
+    optimizer = make_ttt_optimizer(conditioner, args, device)
 
     try:
-        for doc_start, doc_stop in my_docs:
+        for doc_start, doc_stop in ttt_docs:
             doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
             conditioner.reset_parameters()
             reset_adam_state(optimizer)
@@ -1413,13 +1507,6 @@ def eval_val_document_ttt_kv_cached(
     kv_dtype = resolve_kv_cache_dtype(args.kv_dtype)
     score_block = max(1, args.score_block)
     max_eval_seq_len = max(1, args.max_eval_seq_len)
-    if max_eval_seq_len < score_block:
-        raise ValueError(
-            f"MAX_EVAL_SEQ_LEN must be >= SCORE_BLOCK for KV-cached eval; "
-            f"got MAX_EVAL_SEQ_LEN={args.max_eval_seq_len} SCORE_BLOCK={args.score_block}"
-        )
-    prefill_len = min(max(args.prefill_len, score_block), max_eval_seq_len)
-
     loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     token_count = torch.zeros((), device=device, dtype=torch.float64)
     byte_count = torch.zeros((), device=device, dtype=torch.float64)
@@ -1429,6 +1516,29 @@ def eval_val_document_ttt_kv_cached(
     requires_grad = [param.requires_grad for param in base_model.parameters()]
     for param in base_model.parameters():
         param.requires_grad_(False)
+    if max_eval_seq_len < score_block:
+        raise ValueError(
+            f"MAX_EVAL_SEQ_LEN must be >= SCORE_BLOCK for KV-cached eval; "
+            f"got MAX_EVAL_SEQ_LEN={args.max_eval_seq_len} SCORE_BLOCK={args.score_block}"
+        )
+    prefill_len = min(max(args.prefill_len, score_block), max_eval_seq_len)
+    direct_docs = [span for span in my_docs if span[1] - span[0] - 1 <= prefill_len]
+    ttt_docs = [span for span in my_docs if span[1] - span[0] - 1 > prefill_len]
+
+    # These documents fit in the initial prefill chunk, so no TTT update ever fires.
+    eval_documents_without_ttt(
+        args,
+        base_model,
+        device,
+        all_val_tokens,
+        direct_docs,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+        loss_sum,
+        byte_count,
+        token_count,
+    )
 
     conditioner = DocumentConditioner(
         base_model,
@@ -1437,15 +1547,10 @@ def eval_val_document_ttt_kv_cached(
         num_layers=args.ttt_lora_layers,
         state_momentum=args.ttt_state_momentum,
     ).to(device)
-    optimizer = torch.optim.Adam(
-        conditioner.parameters(),
-        lr=args.ttt_lora_lr,
-        betas=(args.beta1, args.beta2),
-        eps=1e-10,
-    )
+    optimizer = make_ttt_optimizer(conditioner, args, device)
 
     try:
-        for doc_start, doc_stop in my_docs:
+        for doc_start, doc_stop in ttt_docs:
             doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
             pred_tokens = doc.numel() - 1
             if pred_tokens <= 0:
@@ -1522,7 +1627,7 @@ def eval_val_document_ttt_kv_cached(
                     optimizer.step()
                 with torch.inference_mode():
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                        _, kv_cache = base_model.forward_logits_stream(
+                        _, kv_cache = base_model.forward_features_stream(
                             x,
                             kv_cache=kv_cache,
                             conditioner=conditioner,

@@ -18,6 +18,7 @@ import sys
 import time
 import uuid
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +61,8 @@ class Hyperparameters:
     diag_eval_tokens = int(os.environ.get("DIAG_EVAL_TOKENS", 1_048_576))
     diag_eval_batch_seqs = int(os.environ.get("DIAG_EVAL_BATCH_SEQS", 16))
     diag_heavy_every = int(os.environ.get("DIAG_HEAVY_EVERY", 200))
+    doc_eval_stride = int(os.environ.get("DOC_EVAL_STRIDE", 128))
+    doc_eval_seq_len = int(os.environ.get("DOC_EVAL_SEQ_LEN", os.environ.get("TRAIN_SEQ_LEN", "1024")))
 
     # Training length.
     iterations = int(os.environ.get("ITERATIONS", 20000))
@@ -96,6 +99,13 @@ class Hyperparameters:
     beta2 = float(os.environ.get("BETA2", 0.95))
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+    ttt_lora_rank = int(os.environ.get("TTT_LORA_RANK", 8))
+    ttt_lora_alpha = float(os.environ.get("TTT_LORA_ALPHA", 16.0))
+    ttt_lora_lr = float(os.environ.get("TTT_LORA_LR", 0.02))
+    ttt_lora_layers = int(os.environ.get("TTT_LORA_LAYERS", 4))
+    ttt_steps_per_stride = int(os.environ.get("TTT_STEPS_PER_STRIDE", 1))
+    ttt_adapt_tokens = int(os.environ.get("TTT_ADAPT_TOKENS", os.environ.get("DOC_EVAL_STRIDE", "128")))
+    ttt_state_momentum = float(os.environ.get("TTT_STATE_MOMENTUM", 0.8))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -215,16 +225,11 @@ def build_sentencepiece_luts(
     )
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
+def load_token_stream(pattern: str) -> Tensor:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
-    # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
-    tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
-    usable = ((tokens.numel() - 1) // seq_len) * seq_len
-    if usable <= 0:
-        raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
-    return tokens[: usable + 1]
+    return torch.cat([load_data_shard(file) for file in files]).contiguous()
 
 
 def eval_val(
@@ -287,6 +292,117 @@ def eval_val(
     tokens_per_byte = val_token_count.item() / val_byte_count.item()
     model.train()
     return float(val_loss.item()), float(bits_per_token * tokens_per_byte)
+
+
+BOS_ID = 1
+
+
+def find_document_spans(tokens: Tensor, bos_id: int = BOS_ID) -> list[tuple[int, int]]:
+    if tokens.numel() < 2:
+        return []
+    bos_positions = (tokens == bos_id).nonzero(as_tuple=True)[0].tolist()
+    if not bos_positions:
+        return [(0, int(tokens.numel()))]
+    if bos_positions[0] != 0:
+        bos_positions = [0] + bos_positions
+    spans: list[tuple[int, int]] = []
+    for i, start in enumerate(bos_positions):
+        stop = bos_positions[i + 1] if i + 1 < len(bos_positions) else int(tokens.numel())
+        if stop - start >= 2:
+            spans.append((start, stop))
+    return spans
+
+
+def take_rank_slice(items: list[tuple[int, int]], rank: int, world_size: int) -> list[tuple[int, int]]:
+    lo = len(items) * rank // world_size
+    hi = len(items) * (rank + 1) // world_size
+    return items[lo:hi]
+
+
+@dataclass(frozen=True)
+class DocumentWindow:
+    window_start: int
+    window_stop: int
+    score_start: int
+    score_stop: int
+    adapt_start: int
+    adapt_stop: int
+
+
+def iter_document_windows(num_tokens: int, max_seq_len: int, stride: int, adapt_tokens: int):
+    pred_tokens = num_tokens - 1
+    if pred_tokens <= 0:
+        return
+    max_seq_len = max(1, max_seq_len)
+    step = max(1, stride)
+    adapt_tokens = max(1, adapt_tokens)
+    for score_start in range(0, pred_tokens, step):
+        score_stop = min(score_start + step, pred_tokens)
+        window_stop = score_stop
+        window_start = max(0, window_stop - max_seq_len)
+        score_lo = score_start - window_start
+        score_hi = score_stop - window_start
+        adapt_width = min(adapt_tokens, score_hi - score_lo)
+        adapt_lo = score_hi - adapt_width
+        yield DocumentWindow(
+            window_start=window_start,
+            window_stop=window_stop,
+            score_start=score_lo,
+            score_stop=score_hi,
+            adapt_start=adapt_lo,
+            adapt_stop=score_hi,
+        )
+
+
+def token_nll(logits: Tensor, targets: Tensor) -> Tensor:
+    return F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)).float(),
+        targets.reshape(-1),
+        reduction="none",
+    ).reshape_as(targets)
+
+
+def accumulate_scored_span(
+    losses: Tensor,
+    x: Tensor,
+    y: Tensor,
+    score_lo: int,
+    score_hi: int,
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+    loss_sum: Tensor,
+    byte_sum: Tensor,
+    token_count: Tensor,
+) -> None:
+    scored_losses = losses[score_lo:score_hi].to(torch.float64)
+    prev = x[score_lo:score_hi]
+    tgt = y[score_lo:score_hi]
+    token_bytes = base_bytes_lut[tgt].to(torch.float64)
+    token_bytes += (has_leading_space_lut[tgt] & ~is_boundary_token_lut[prev]).to(torch.float64)
+    loss_sum += scored_losses.sum()
+    byte_sum += token_bytes.sum()
+    token_count += float(score_hi - score_lo)
+
+
+def weighted_ttt_loss(losses: Tensor, start: int, stop: int) -> Tensor:
+    span = losses[start:stop]
+    if span.numel() <= 1:
+        return span.mean()
+    weights = torch.linspace(0.5, 1.0, span.numel(), device=span.device, dtype=span.dtype)
+    weights /= weights.sum()
+    return torch.sum(span * weights)
+
+
+def reduce_validation_totals(loss_sum: Tensor, token_count: Tensor, byte_count: Tensor) -> tuple[float, float]:
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(token_count, op=dist.ReduceOp.SUM)
+        dist.all_reduce(byte_count, op=dist.ReduceOp.SUM)
+    val_loss = float((loss_sum / token_count).item())
+    bits_per_token = val_loss / math.log(2.0)
+    tokens_per_byte = token_count.item() / byte_count.item()
+    return val_loss, float(bits_per_token * tokens_per_byte)
 
 # -----------------------------
 # POST-TRAINING QUANTIZATION
@@ -563,6 +679,115 @@ def apply_rotary_emb(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return torch.cat((x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos), dim=-1)
 
 
+class LowRankAdapter(nn.Module):
+    def __init__(self, in_features: int, out_features: int, rank: int, alpha: float, cond_dim: int):
+        super().__init__()
+        self.scale = alpha / max(rank, 1)
+        self.down = nn.Linear(in_features, rank, bias=False)
+        self.up = nn.Linear(rank, out_features, bias=False)
+        self.cond_gate = nn.Linear(cond_dim, rank, bias=False)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.kaiming_uniform_(self.down.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.up.weight)
+        nn.init.zeros_(self.cond_gate.weight)
+
+    def forward(self, x: Tensor, doc_state: Tensor | None) -> Tensor:
+        low_rank = self.down(x)
+        if doc_state is not None:
+            if doc_state.ndim == 1:
+                doc_state = doc_state.unsqueeze(0)
+            gate = 1.0 + torch.tanh(self.cond_gate(doc_state)).to(dtype=low_rank.dtype)
+            low_rank = low_rank * gate[:, None, :]
+        return self.up(low_rank) * self.scale
+
+
+class ConditionedAttentionAdapter(nn.Module):
+    def __init__(self, dim: int, kv_dim: int, rank: int, alpha: float, cond_dim: int):
+        super().__init__()
+        self.q_delta = LowRankAdapter(dim, dim, rank, alpha, cond_dim)
+        self.v_delta = LowRankAdapter(dim, kv_dim, rank, alpha, cond_dim)
+        self.out_delta = LowRankAdapter(dim, dim, rank, alpha, cond_dim)
+
+    def reset_parameters(self) -> None:
+        self.q_delta.reset_parameters()
+        self.v_delta.reset_parameters()
+        self.out_delta.reset_parameters()
+
+
+def select_adapter_blocks(total_blocks: int, num_layers: int) -> tuple[int, ...]:
+    num_layers = max(1, min(num_layers, total_blocks))
+    if num_layers == total_blocks:
+        return tuple(range(total_blocks))
+    block_ids: list[int] = []
+    seen: set[int] = set()
+    denom = max(num_layers - 1, 1)
+    for i in range(num_layers):
+        block_idx = int(round(i * (total_blocks - 1) / denom))
+        if block_idx not in seen:
+            block_ids.append(block_idx)
+            seen.add(block_idx)
+    if len(block_ids) < num_layers:
+        for block_idx in range(total_blocks - 1, -1, -1):
+            if block_idx not in seen:
+                block_ids.append(block_idx)
+                seen.add(block_idx)
+            if len(block_ids) == num_layers:
+                break
+    return tuple(sorted(block_ids))
+
+
+class DocumentConditioner(nn.Module):
+    def __init__(self, model: "GPT", rank: int, alpha: float, num_layers: int, state_momentum: float):
+        super().__init__()
+        self.state_dim = model.tok_emb.embedding_dim
+        self.state_momentum = min(max(state_momentum, 0.0), 0.999)
+        total_blocks = len(model.blocks)
+        self.active_block_ids = select_adapter_blocks(total_blocks, num_layers)
+        self.attn_adapters = nn.ModuleDict(
+            {
+                str(block_idx): ConditionedAttentionAdapter(
+                    self.state_dim,
+                    model.blocks[block_idx].attn.c_v.weight.shape[0],
+                    rank,
+                    alpha,
+                    self.state_dim,
+                )
+                for block_idx in self.active_block_ids
+            }
+        )
+        self.logit_delta = LowRankAdapter(
+            self.state_dim,
+            model.tok_emb.num_embeddings,
+            rank,
+            alpha,
+            self.state_dim,
+        )
+
+    def reset_parameters(self) -> None:
+        for adapter in self.attn_adapters.values():
+            adapter.reset_parameters()
+        self.logit_delta.reset_parameters()
+
+    def initial_state(self, device: torch.device) -> Tensor:
+        return torch.zeros(1, self.state_dim, device=device, dtype=torch.float32)
+
+    def attn_for_block(self, block_idx: int) -> ConditionedAttentionAdapter | None:
+        key = str(block_idx)
+        return self.attn_adapters[key] if key in self.attn_adapters else None
+
+    @torch.no_grad()
+    def update_state(self, doc_state: Tensor, hidden: Tensor, start: int, stop: int) -> Tensor:
+        if stop <= start:
+            return doc_state
+        summary = hidden[start:stop].float().mean(dim=0, keepdim=True)
+        summary = F.rms_norm(summary, (summary.size(-1),))
+        if doc_state.numel() == 0:
+            return summary
+        return torch.lerp(doc_state, summary, 1.0 - self.state_momentum)
+
+
 try:
     _SDPA_SUPPORTS_ENABLE_GQA = "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
 except (TypeError, ValueError):
@@ -614,11 +839,23 @@ class CausalSelfAttention(nn.Module):
         self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
         self.rotary = Rotary(self.head_dim, base=rope_base)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        adapter: ConditionedAttentionAdapter | None = None,
+        doc_state: Tensor | None = None,
+    ) -> Tensor:
         bsz, seqlen, dim = x.shape
-        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = self.c_q(x)
+        if adapter is not None:
+            q = q + adapter.q_delta(x, doc_state)
+        k = self.c_k(x)
+        v = self.c_v(x)
+        if adapter is not None:
+            v = v + adapter.v_delta(x, doc_state)
+        q = q.reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q = F.rms_norm(q, (q.size(-1),))
         k = F.rms_norm(k, (k.size(-1),))
         cos, sin = self.rotary(seqlen, x.device, q.dtype)
@@ -627,7 +864,10 @@ class CausalSelfAttention(nn.Module):
         q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
         y = scaled_dot_product_attention_gqa(q, k, v, is_causal=True)
         y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
-        return self.proj(y)
+        out = self.proj(y)
+        if adapter is not None:
+            out = out + adapter.out_delta(y, doc_state)
+        return out
 
 
 class MLP(nn.Module):
@@ -663,10 +903,16 @@ class Block(nn.Module):
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
 
-    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        x0: Tensor,
+        attn_adapter: ConditionedAttentionAdapter | None = None,
+        doc_state: Tensor | None = None,
+    ) -> Tensor:
         mix = self.resid_mix.to(dtype=x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        attn_out = self.attn(self.attn_norm(x), adapter=attn_adapter, doc_state=doc_state)
         x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
         x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
@@ -729,7 +975,12 @@ class GPT(nn.Module):
         targets = target_ids.reshape(-1)
         return F.cross_entropy(logits.float(), targets, reduction="mean")
 
-    def forward_logits(self, input_ids: Tensor) -> Tensor:
+    def forward_features(
+        self,
+        input_ids: Tensor,
+        conditioner: DocumentConditioner | None = None,
+        doc_state: Tensor | None = None,
+    ) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
@@ -737,21 +988,181 @@ class GPT(nn.Module):
 
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](
+                x,
+                x0,
+                attn_adapter=None if conditioner is None else conditioner.attn_for_block(i),
+                doc_state=doc_state,
+            )
             skips.append(x)
         for i in range(self.num_decoder_layers):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            block_idx = self.num_encoder_layers + i
+            x = self.blocks[block_idx](
+                x,
+                x0,
+                attn_adapter=None if conditioner is None else conditioner.attn_for_block(block_idx),
+                doc_state=doc_state,
+            )
+        return self.final_norm(x)
 
-        x = self.final_norm(x)
+    def forward_logits(
+        self,
+        input_ids: Tensor,
+        conditioner: DocumentConditioner | None = None,
+        doc_state: Tensor | None = None,
+        return_hidden: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        x = self.forward_features(input_ids, conditioner=conditioner, doc_state=doc_state)
         if self.tie_embeddings:
             logits_proj = F.linear(x, self.tok_emb.weight)
         else:
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
             logits_proj = self.lm_head(x)
-        return self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+        if conditioner is not None:
+            logits_proj = logits_proj + conditioner.logit_delta(x, doc_state)
+        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+        if return_hidden:
+            return logits, x
+        return logits
+
+
+# -----------------------------
+# DOCUMENT-SCOPED EVALUATION
+# -----------------------------
+
+def reset_adam_state(optimizer: torch.optim.Optimizer) -> None:
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state:
+                continue
+            if "exp_avg" in state:
+                state["exp_avg"].zero_()
+            if "exp_avg_sq" in state:
+                state["exp_avg_sq"].zero_()
+            if "max_exp_avg_sq" in state:
+                state["max_exp_avg_sq"].zero_()
+            if "step" in state:
+                if torch.is_tensor(state["step"]):
+                    state["step"].zero_()
+                else:
+                    state["step"] = 0
+
+
+def eval_val_document_ttt(
+    args: Hyperparameters,
+    base_model: GPT,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    all_val_tokens: Tensor,
+    document_spans: list[tuple[int, int]],
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
+    if args.ttt_lora_rank <= 0:
+        raise ValueError("TTT_LORA_RANK must be positive to enable document test-time training")
+
+    loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    token_count = torch.zeros((), device=device, dtype=torch.float64)
+    byte_count = torch.zeros((), device=device, dtype=torch.float64)
+    my_docs = take_rank_slice(document_spans, rank, world_size)
+    was_training = base_model.training
+    base_model.eval()
+    requires_grad = [param.requires_grad for param in base_model.parameters()]
+    for param in base_model.parameters():
+        param.requires_grad_(False)
+
+    conditioner = DocumentConditioner(
+        base_model,
+        rank=args.ttt_lora_rank,
+        alpha=args.ttt_lora_alpha,
+        num_layers=args.ttt_lora_layers,
+        state_momentum=args.ttt_state_momentum,
+    ).to(device)
+    optimizer = torch.optim.Adam(
+        conditioner.parameters(),
+        lr=args.ttt_lora_lr,
+        betas=(args.beta1, args.beta2),
+        eps=1e-10,
+    )
+
+    try:
+        for doc_start, doc_stop in my_docs:
+            doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
+            conditioner.reset_parameters()
+            reset_adam_state(optimizer)
+            doc_state = conditioner.initial_state(device)
+            pred_tokens = doc.numel() - 1
+
+            for window in iter_document_windows(
+                doc.numel(),
+                args.doc_eval_seq_len,
+                args.doc_eval_stride,
+                args.ttt_adapt_tokens,
+            ):
+                x = doc[window.window_start : window.window_stop].unsqueeze(0)
+                y = doc[window.window_start + 1 : window.window_stop + 1].unsqueeze(0)
+                score_stop = window.window_start + window.score_stop
+                needs_update = args.ttt_steps_per_stride > 0 and score_stop < pred_tokens
+                grad_mode = torch.enable_grad() if needs_update else torch.inference_mode()
+                with grad_mode:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        logits, hidden = base_model.forward_logits(
+                            x,
+                            conditioner=conditioner,
+                            doc_state=doc_state,
+                            return_hidden=True,
+                        )
+                        losses = token_nll(logits, y)[0]
+
+                accumulate_scored_span(
+                    losses.detach(),
+                    x[0],
+                    y[0],
+                    window.score_start,
+                    window.score_stop,
+                    base_bytes_lut,
+                    has_leading_space_lut,
+                    is_boundary_token_lut,
+                    loss_sum,
+                    byte_count,
+                    token_count,
+                )
+                doc_state = conditioner.update_state(
+                    doc_state,
+                    hidden.detach()[0],
+                    window.adapt_start,
+                    window.score_stop,
+                )
+                if not needs_update:
+                    continue
+
+                optimizer.zero_grad(set_to_none=True)
+                weighted_ttt_loss(losses, window.adapt_start, window.adapt_stop).backward()
+                optimizer.step()
+                for _ in range(1, args.ttt_steps_per_stride):
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        extra_logits = base_model.forward_logits(
+                            x,
+                            conditioner=conditioner,
+                            doc_state=doc_state,
+                        )
+                        extra_losses = token_nll(extra_logits, y)[0]
+                    weighted_ttt_loss(extra_losses, window.adapt_start, window.adapt_stop).backward()
+                    optimizer.step()
+    finally:
+        optimizer.zero_grad(set_to_none=True)
+        for param, flag in zip(base_model.parameters(), requires_grad, strict=True):
+            param.requires_grad_(flag)
+        base_model.train(was_training)
+
+    return reduce_validation_totals(loss_sum, token_count, byte_count)
 
 
 # -----------------------------
@@ -844,7 +1255,12 @@ def main() -> None:
         )
     dataset_dir = Path(args.data_path).resolve()
     actual_train_files = len(list(dataset_dir.glob("fineweb_train_*.bin")))
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    val_all_tokens = load_token_stream(args.val_files)
+    usable_val_tokens = ((val_all_tokens.numel() - 1) // args.train_seq_len) * args.train_seq_len
+    if usable_val_tokens <= 0:
+        raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={args.train_seq_len}")
+    val_tokens = val_all_tokens[: usable_val_tokens + 1]
+    document_spans = find_document_spans(val_all_tokens)
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size, device
     )
@@ -852,6 +1268,11 @@ def main() -> None:
     log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
     log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
+    log0(
+        f"doc_eval:docs:{len(document_spans)} stride:{args.doc_eval_stride} seq_len:{args.doc_eval_seq_len} "
+        f"ttt_rank:{args.ttt_lora_rank} ttt_layers:{args.ttt_lora_layers} "
+        f"adapt_tokens:{args.ttt_adapt_tokens} state_momentum:{args.ttt_state_momentum:.3f}"
+    )
 
     # -----------------------------
     # MODEL + OPTIMIZER SETUP
@@ -876,6 +1297,7 @@ def main() -> None:
     restore_low_dim_params_to_fp32(base_model)
     compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
     model: nn.Module = DDP(compiled_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else compiled_model
+    ttt_blocks = select_adapter_blocks(len(base_model.blocks), args.ttt_lora_layers)
 
     # Optimizer split:
     # - token embedding (Adam) uses EMBED_LR
@@ -931,6 +1353,7 @@ def main() -> None:
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
+    log0(f"ttt_adapter_blocks:{','.join(str(idx) for idx in ttt_blocks)}")
     log0(
         f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
         f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
@@ -1208,6 +1631,28 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+
+    if args.doc_eval_stride > 0 and args.ttt_lora_rank > 0:
+        torch._dynamo.reset()
+        torch.cuda.synchronize()
+        t_ttt = time.perf_counter()
+        ttt_val_loss, ttt_val_bpb = eval_val_document_ttt(
+            args,
+            base_model,
+            rank,
+            world_size,
+            device,
+            val_all_tokens,
+            document_spans,
+            base_bytes_lut,
+            has_leading_space_lut,
+            is_boundary_token_lut,
+        )
+        torch.cuda.synchronize()
+        log0(
+            f"final_int8_doc_ttt_lora val_loss:{ttt_val_loss:.4f} val_bpb:{ttt_val_bpb:.4f} "
+            f"eval_time:{1000.0 * (time.perf_counter() - t_ttt):.0f}ms"
+        )
 
     if distributed:
         dist.destroy_process_group()

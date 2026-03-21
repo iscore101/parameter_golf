@@ -104,6 +104,7 @@ class Hyperparameters:
     ttt_lora_lr = float(os.environ.get("TTT_LORA_LR", 0.02))
     ttt_lora_layers = int(os.environ.get("TTT_LORA_LAYERS", 4))
     ttt_steps_per_stride = int(os.environ.get("TTT_STEPS_PER_STRIDE", 1))
+    ttt_batch_size = int(os.environ.get("TTT_BATCH_SIZE", 32))
     ttt_adapt_tokens = int(os.environ.get("TTT_ADAPT_TOKENS", os.environ.get("DOC_EVAL_STRIDE", "128")))
     ttt_state_momentum = float(os.environ.get("TTT_STATE_MOMENTUM", 0.8))
 
@@ -392,6 +393,17 @@ def weighted_ttt_loss(losses: Tensor, start: int, stop: int) -> Tensor:
     weights = torch.linspace(0.5, 1.0, span.numel(), device=span.device, dtype=span.dtype)
     weights /= weights.sum()
     return torch.sum(span * weights)
+
+
+def batched_weighted_ttt_loss(losses: Tensor, windows: list[DocumentWindow], needs_update: Tensor) -> Tensor:
+    per_doc_losses: list[Tensor] = []
+    active_losses = losses[: len(windows)]
+    for doc_idx, window in enumerate(windows):
+        if bool(needs_update[doc_idx].item()):
+            per_doc_losses.append(weighted_ttt_loss(active_losses[doc_idx], window.adapt_start, window.adapt_stop))
+        else:
+            per_doc_losses.append(active_losses[doc_idx].new_zeros(()))
+    return torch.stack(per_doc_losses).sum()
 
 
 def reduce_validation_totals(loss_sum: Tensor, token_count: Tensor, byte_count: Tensor) -> tuple[float, float]:
@@ -788,6 +800,123 @@ class DocumentConditioner(nn.Module):
         return torch.lerp(doc_state, summary, 1.0 - self.state_momentum)
 
 
+class BatchedLowRankAdapter(nn.Module):
+    def __init__(
+        self,
+        max_batch_size: int,
+        in_features: int,
+        out_features: int,
+        rank: int,
+        alpha: float,
+        cond_dim: int,
+    ):
+        super().__init__()
+        self.max_batch_size = max_batch_size
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+        self.scale = alpha / max(rank, 1)
+        self.down = nn.Parameter(torch.empty(max_batch_size, rank, in_features))
+        self.up = nn.Parameter(torch.empty(max_batch_size, out_features, rank))
+        self.cond_gate = nn.Parameter(torch.empty(max_batch_size, rank, cond_dim))
+        self.reset_parameters()
+
+    def reset_parameters(self, batch_size: int | None = None) -> None:
+        n = self.max_batch_size if batch_size is None else max(0, min(batch_size, self.max_batch_size))
+        if n == 0:
+            return
+        bound = 1.0 / math.sqrt(self.in_features)
+        with torch.no_grad():
+            self.down[:n].uniform_(-bound, bound)
+            self.up[:n].zero_()
+            self.cond_gate[:n].zero_()
+
+    def forward(self, x: Tensor, doc_state: Tensor | None) -> Tensor:
+        bsz = x.size(0)
+        down = self.down[:bsz].to(dtype=x.dtype)
+        low_rank = torch.bmm(x, down.transpose(1, 2))
+        if doc_state is not None:
+            gate_logits = torch.bmm(self.cond_gate[:bsz], doc_state.unsqueeze(-1)).squeeze(-1)
+            gate = 1.0 + torch.tanh(gate_logits).to(dtype=low_rank.dtype)
+            low_rank = low_rank * gate[:, None, :]
+        up = self.up[:bsz].to(dtype=x.dtype)
+        return torch.bmm(low_rank, up.transpose(1, 2)) * self.scale
+
+
+class BatchedConditionedAttentionAdapter(nn.Module):
+    def __init__(self, max_batch_size: int, dim: int, kv_dim: int, rank: int, alpha: float, cond_dim: int):
+        super().__init__()
+        self.q_delta = BatchedLowRankAdapter(max_batch_size, dim, dim, rank, alpha, cond_dim)
+        self.v_delta = BatchedLowRankAdapter(max_batch_size, dim, kv_dim, rank, alpha, cond_dim)
+        self.out_delta = BatchedLowRankAdapter(max_batch_size, dim, dim, rank, alpha, cond_dim)
+
+    def reset_parameters(self, batch_size: int | None = None) -> None:
+        self.q_delta.reset_parameters(batch_size)
+        self.v_delta.reset_parameters(batch_size)
+        self.out_delta.reset_parameters(batch_size)
+
+
+class BatchedDocumentConditioner(nn.Module):
+    def __init__(
+        self,
+        max_batch_size: int,
+        model: "GPT",
+        rank: int,
+        alpha: float,
+        num_layers: int,
+        state_momentum: float,
+    ):
+        super().__init__()
+        self.max_batch_size = max_batch_size
+        self.state_dim = model.tok_emb.embedding_dim
+        self.state_momentum = min(max(state_momentum, 0.0), 0.999)
+        total_blocks = len(model.blocks)
+        self.active_block_ids = select_adapter_blocks(total_blocks, num_layers)
+        self.attn_adapters = nn.ModuleDict(
+            {
+                str(block_idx): BatchedConditionedAttentionAdapter(
+                    max_batch_size,
+                    self.state_dim,
+                    model.blocks[block_idx].attn.c_v.weight.shape[0],
+                    rank,
+                    alpha,
+                    self.state_dim,
+                )
+                for block_idx in self.active_block_ids
+            }
+        )
+        self.logit_delta = BatchedLowRankAdapter(
+            max_batch_size,
+            self.state_dim,
+            model.tok_emb.num_embeddings,
+            rank,
+            alpha,
+            self.state_dim,
+        )
+
+    def reset_parameters(self, batch_size: int | None = None) -> None:
+        for adapter in self.attn_adapters.values():
+            adapter.reset_parameters(batch_size)
+        self.logit_delta.reset_parameters(batch_size)
+
+    def initial_state(self, batch_size: int, device: torch.device) -> Tensor:
+        return torch.zeros(batch_size, self.state_dim, device=device, dtype=torch.float32)
+
+    def attn_for_block(self, block_idx: int) -> BatchedConditionedAttentionAdapter | None:
+        key = str(block_idx)
+        return self.attn_adapters[key] if key in self.attn_adapters else None
+
+    @torch.no_grad()
+    def update_states(self, doc_state: Tensor, hidden: Tensor, windows: list[DocumentWindow]) -> Tensor:
+        for doc_idx, window in enumerate(windows):
+            if window.score_stop <= window.adapt_start:
+                continue
+            summary = hidden[doc_idx, window.adapt_start : window.score_stop].float().mean(dim=0)
+            summary = F.rms_norm(summary.unsqueeze(0), (summary.numel(),)).squeeze(0)
+            doc_state[doc_idx] = torch.lerp(doc_state[doc_idx], summary, 1.0 - self.state_momentum)
+        return doc_state
+
+
 try:
     _SDPA_SUPPORTS_ENABLE_GQA = "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
 except (TypeError, ValueError):
@@ -1071,93 +1200,152 @@ def eval_val_document_ttt(
     token_count = torch.zeros((), device=device, dtype=torch.float64)
     byte_count = torch.zeros((), device=device, dtype=torch.float64)
     my_docs = take_rank_slice(document_spans, rank, world_size)
+    ttt_batch_size = max(1, args.ttt_batch_size)
     was_training = base_model.training
     base_model.eval()
     requires_grad = [param.requires_grad for param in base_model.parameters()]
     for param in base_model.parameters():
         param.requires_grad_(False)
 
-    conditioner = DocumentConditioner(
+    prepared_docs = []
+    for doc_start, doc_stop in my_docs:
+        windows = list(
+            iter_document_windows(
+                doc_stop - doc_start,
+                args.doc_eval_seq_len,
+                args.doc_eval_stride,
+                args.ttt_adapt_tokens,
+            )
+        )
+        if windows:
+            prepared_docs.append((doc_start, doc_stop, windows))
+    prepared_docs.sort(key=lambda item: (len(item[2]), item[1] - item[0]), reverse=True)
+
+    reusable_conditioner = BatchedDocumentConditioner(
+        ttt_batch_size,
         base_model,
         rank=args.ttt_lora_rank,
         alpha=args.ttt_lora_alpha,
         num_layers=args.ttt_lora_layers,
         state_momentum=args.ttt_state_momentum,
     ).to(device)
-    optimizer = torch.optim.Adam(
-        conditioner.parameters(),
+    reusable_optimizer = torch.optim.Adam(
+        reusable_conditioner.parameters(),
         lr=args.ttt_lora_lr,
         betas=(args.beta1, args.beta2),
         eps=1e-10,
     )
 
-    try:
-        for doc_start, doc_stop in my_docs:
-            doc = all_val_tokens[doc_start:doc_stop].to(device=device, dtype=torch.int64, non_blocking=True)
-            conditioner.reset_parameters()
-            reset_adam_state(optimizer)
-            doc_state = conditioner.initial_state(device)
-            pred_tokens = doc.numel() - 1
+    def make_small_batch_conditioner(batch_size: int) -> tuple[BatchedDocumentConditioner, torch.optim.Optimizer]:
+        conditioner = BatchedDocumentConditioner(
+            batch_size,
+            base_model,
+            rank=args.ttt_lora_rank,
+            alpha=args.ttt_lora_alpha,
+            num_layers=args.ttt_lora_layers,
+            state_momentum=args.ttt_state_momentum,
+        ).to(device)
+        optimizer = torch.optim.Adam(
+            conditioner.parameters(),
+            lr=args.ttt_lora_lr,
+            betas=(args.beta1, args.beta2),
+            eps=1e-10,
+        )
+        return conditioner, optimizer
 
-            for window in iter_document_windows(
-                doc.numel(),
-                args.doc_eval_seq_len,
-                args.doc_eval_stride,
-                args.ttt_adapt_tokens,
-            ):
-                x = doc[window.window_start : window.window_stop].unsqueeze(0)
-                y = doc[window.window_start + 1 : window.window_stop + 1].unsqueeze(0)
-                score_stop = window.window_start + window.score_stop
-                needs_update = args.ttt_steps_per_stride > 0 and score_stop < pred_tokens
-                grad_mode = torch.enable_grad() if needs_update else torch.inference_mode()
+    try:
+        for batch_start in range(0, len(prepared_docs), ttt_batch_size):
+            batch = prepared_docs[batch_start : batch_start + ttt_batch_size]
+            cur_bsz = len(batch)
+            if cur_bsz == ttt_batch_size:
+                conditioner = reusable_conditioner
+                optimizer = reusable_optimizer
+                conditioner.reset_parameters(cur_bsz)
+                reset_adam_state(optimizer)
+            else:
+                conditioner, optimizer = make_small_batch_conditioner(cur_bsz)
+                conditioner.reset_parameters(cur_bsz)
+
+            docs_cpu = [all_val_tokens[doc_start:doc_stop] for doc_start, doc_stop, _ in batch]
+            windows_per_doc = [windows for _, _, windows in batch]
+            window_counts = [len(windows) for windows in windows_per_doc]
+            doc_state = conditioner.initial_state(cur_bsz, device)
+            max_windows = window_counts[0]
+
+            for wi in range(max_windows):
+                active_count = sum(wi < count for count in window_counts)
+                active_windows = [windows_per_doc[doc_idx][wi] for doc_idx in range(active_count)]
+                max_window_len = max(window.window_stop - window.window_start for window in active_windows)
+                x = torch.zeros(active_count, max_window_len, dtype=torch.int64, device=device)
+                y = torch.zeros(active_count, max_window_len, dtype=torch.int64, device=device)
+                needs_update = torch.zeros(active_count, dtype=torch.bool, device=device)
+
+                for doc_idx, window in enumerate(active_windows):
+                    doc = docs_cpu[doc_idx]
+                    chunk = doc[window.window_start : window.window_stop + 1].to(
+                        device=device,
+                        dtype=torch.int64,
+                        non_blocking=True,
+                    )
+                    window_len = window.window_stop - window.window_start
+                    x[doc_idx, :window_len] = chunk[:-1]
+                    y[doc_idx, :window_len] = chunk[1:]
+                    needs_update[doc_idx] = (
+                        args.ttt_steps_per_stride > 0
+                        and (window.window_start + window.score_stop) < (doc.numel() - 1)
+                    )
+
+                active_state = doc_state[:active_count]
+                needs_train_any = bool(needs_update.any().item())
+                grad_mode = torch.enable_grad() if needs_train_any else torch.inference_mode()
                 with grad_mode:
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         logits, hidden = base_model.forward_logits(
                             x,
                             conditioner=conditioner,
-                            doc_state=doc_state,
+                            doc_state=active_state,
                             return_hidden=True,
                         )
-                        losses = token_nll(logits, y)[0]
+                        losses = token_nll(logits, y)
 
-                accumulate_scored_span(
-                    losses.detach(),
-                    x[0],
-                    y[0],
-                    window.score_start,
-                    window.score_stop,
-                    base_bytes_lut,
-                    has_leading_space_lut,
-                    is_boundary_token_lut,
-                    loss_sum,
-                    byte_count,
-                    token_count,
-                )
-                doc_state = conditioner.update_state(
-                    doc_state,
-                    hidden.detach()[0],
-                    window.adapt_start,
-                    window.score_stop,
-                )
-                if not needs_update:
+                with torch.no_grad():
+                    for doc_idx, window in enumerate(active_windows):
+                        accumulate_scored_span(
+                            losses[doc_idx].detach(),
+                            x[doc_idx],
+                            y[doc_idx],
+                            window.score_start,
+                            window.score_stop,
+                            base_bytes_lut,
+                            has_leading_space_lut,
+                            is_boundary_token_lut,
+                            loss_sum,
+                            byte_count,
+                            token_count,
+                        )
+                    next_state = conditioner.update_states(active_state.clone(), hidden.detach(), active_windows)
+
+                if not needs_train_any:
+                    doc_state[:active_count] = next_state
                     continue
 
                 optimizer.zero_grad(set_to_none=True)
-                weighted_ttt_loss(losses, window.adapt_start, window.adapt_stop).backward()
+                batched_weighted_ttt_loss(losses, active_windows, needs_update).backward()
                 optimizer.step()
+                doc_state[:active_count] = next_state
                 for _ in range(1, args.ttt_steps_per_stride):
                     optimizer.zero_grad(set_to_none=True)
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         extra_logits = base_model.forward_logits(
                             x,
                             conditioner=conditioner,
-                            doc_state=doc_state,
+                            doc_state=doc_state[:active_count],
                         )
-                        extra_losses = token_nll(extra_logits, y)[0]
-                    weighted_ttt_loss(extra_losses, window.adapt_start, window.adapt_stop).backward()
+                        extra_losses = token_nll(extra_logits, y)
+                    batched_weighted_ttt_loss(extra_losses, active_windows, needs_update).backward()
                     optimizer.step()
     finally:
-        optimizer.zero_grad(set_to_none=True)
+        reusable_optimizer.zero_grad(set_to_none=True)
         for param, flag in zip(base_model.parameters(), requires_grad, strict=True):
             param.requires_grad_(flag)
         base_model.train(was_training)
@@ -1271,7 +1459,8 @@ def main() -> None:
     log0(
         f"doc_eval:docs:{len(document_spans)} stride:{args.doc_eval_stride} seq_len:{args.doc_eval_seq_len} "
         f"ttt_rank:{args.ttt_lora_rank} ttt_layers:{args.ttt_lora_layers} "
-        f"adapt_tokens:{args.ttt_adapt_tokens} state_momentum:{args.ttt_state_momentum:.3f}"
+        f"batch_size:{args.ttt_batch_size} adapt_tokens:{args.ttt_adapt_tokens} "
+        f"state_momentum:{args.ttt_state_momentum:.3f}"
     )
 
     # -----------------------------
@@ -1354,6 +1543,7 @@ def main() -> None:
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
     log0(f"ttt_adapter_blocks:{','.join(str(idx) for idx in ttt_blocks)}")
+    log0(f"ttt_eval_mode:batched_document_conditioner batch_size:{args.ttt_batch_size}")
     log0(
         f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
         f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
